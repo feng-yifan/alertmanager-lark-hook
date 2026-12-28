@@ -2796,28 +2796,39 @@ async fn post_card_callback(h: &Harness, body: Value) -> (reqwest::StatusCode, V
     (status, parsed)
 }
 
-fn ignore_event(token: &str, group_id: &str) -> Value {
+fn ignore_event(token: &str, group_id: &str, open_message_id: &str) -> Value {
     json!({
         "schema": "2.0",
         "header": {"event_id": "evt_1", "event_type": "card.action.trigger", "token": token, "app_id": "cli_test"},
         "event": {
             "operator": {"open_id": "ou_tester"},
             "action": {"tag": "button", "value": {"alkh_action": "ignore_unpin", "alert_group_id": group_id}},
-            "context": {"open_message_id": "om_x", "open_chat_id": "oc_test_group"}
+            "context": {"open_message_id": open_message_id, "open_chat_id": "oc_test_group"}
         }
     })
 }
 
-fn restore_event(token: &str, group_id: &str) -> Value {
+fn restore_event(token: &str, group_id: &str, open_message_id: &str) -> Value {
     json!({
         "schema": "2.0",
         "header": {"event_id": "evt_2", "event_type": "card.action.trigger", "token": token, "app_id": "cli_test"},
         "event": {
             "operator": {"open_id": "ou_tester"},
             "action": {"tag": "button", "value": {"alkh_action": "restore_pin", "alert_group_id": group_id}},
-            "context": {"open_message_id": "om_x", "open_chat_id": "oc_test_group"}
+            "context": {"open_message_id": open_message_id, "open_chat_id": "oc_test_group"}
         }
     })
+}
+
+/// 分组详情里按 created_at 倒序的、有 `lark_message_id` 的投递 message_id 列表。
+async fn group_message_ids(h: &Harness, gid: &str) -> Vec<String> {
+    let (_, g) = h.get(&format!("/api/v1/alert-groups/{gid}")).await;
+    g["deliveries"]
+        .as_array()
+        .expect("deliveries 应为数组")
+        .iter()
+        .filter_map(|d| d["lark_message_id"].as_str().map(str::to_string))
+        .collect()
 }
 
 async fn wait_pin_ignored(h: &Harness, gid: &str, secs: u64) -> Value {
@@ -2854,7 +2865,8 @@ async fn card_ignore_unpin_suppresses_future_pins_and_reopen_restores() {
     };
 
     // 点「忽略并 unpin」：异步执行，等标志落库且 Pin 被撤销。
-    let (status, resp) = post_card_callback(&h, ignore_event("test-verify-token-123", &gid)).await;
+    let (status, resp) =
+        post_card_callback(&h, ignore_event("test-verify-token-123", &gid, &first_pin)).await;
     assert_eq!(status, 200, "{resp}");
     let g = wait_pin_ignored(&h, &gid, 3).await;
     assert_eq!(
@@ -2937,9 +2949,11 @@ async fn card_restore_pin_toggles_back_and_repins() {
         1,
         "开启 pin_unresolved 后 firing 应 Pin"
     );
+    let current_msg = h.fake.snapshot().pinned[0].clone();
 
     // 忽略：即时卡片应带回，且标志落库。
-    let (status, resp) = post_card_callback(&h, ignore_event("test-token-r4c", &gid)).await;
+    let (status, resp) =
+        post_card_callback(&h, ignore_event("test-token-r4c", &gid, &current_msg)).await;
     assert_eq!(status, 200, "{resp}");
     assert!(
         resp.get("card").is_some(),
@@ -2953,7 +2967,8 @@ async fn card_restore_pin_toggles_back_and_repins() {
     );
 
     // 恢复：即时卡片应带回，标志应清除，活跃卡片应重新 Pin。
-    let (status, resp) = post_card_callback(&h, restore_event("test-token-r4c", &gid)).await;
+    let (status, resp) =
+        post_card_callback(&h, restore_event("test-token-r4c", &gid, &current_msg)).await;
     assert_eq!(status, 200, "{resp}");
     assert!(
         resp.get("card").is_some(),
@@ -3005,7 +3020,8 @@ async fn card_callback_rejects_bad_token_and_answers_challenge() {
         assert!(body.get("challenge").is_some(), "必须回 challenge: {body}");
     }
 
-    let (status, _) = post_card_callback(&h, ignore_event("wrong-token-xxxx", "whatever")).await;
+    let (status, _) =
+        post_card_callback(&h, ignore_event("wrong-token-xxxx", "whatever", "om_x")).await;
     assert_eq!(status, 403, "错误 Verification Token 必须被拒绝");
 }
 
@@ -3014,8 +3030,168 @@ async fn card_callback_rejects_bad_token_and_answers_challenge() {
 async fn card_callback_503_when_token_not_configured() {
     let mut h = start().await;
     let _ = h.create_channel().await;
-    let (status, _) = post_card_callback(&h, ignore_event("any-token", "whatever")).await;
+    let (status, _) = post_card_callback(&h, ignore_event("any-token", "whatever", "om_x")).await;
     assert_eq!(status, 503, "未配置 Verification Token 时应拒绝事件回调");
+}
+
+/// 回归：点旧卡（不是该分组当前卡片）的按钮时，回调响应不得带 `card`。
+///
+/// 飞书会把响应里的 `card` 覆盖到被点击的那条消息上；若无条件按当前分组快照重渲染，
+/// 旧卡会被刷成与最新卡相同内容，群里出现同文重复卡片。
+#[tokio::test]
+async fn card_callback_from_old_card_returns_no_card() {
+    let mut h = start().await;
+    let _ = h.create_channel().await;
+    let channel_id = h.channel_id.clone().unwrap();
+    put_policy_flag(&h, &channel_id, "pin_unresolved", json!(true)).await;
+    put_policy_flag(&h, &channel_id, "repeat_policy", json!("send")).await;
+    put_settings_with_token(&h, "test-token-old-card").await;
+
+    // 第一次告警发出旧卡；清掉去重后再推一次重复通知 → 发出新卡（当前卡片）。
+    let (_, body) = h.push(firing_payload(1)).await;
+    let gid = body["alert_group_id"].as_str().unwrap().to_string();
+    sqlx::query("DELETE FROM event_dedup")
+        .execute(&h.pool)
+        .await
+        .expect("清空去重表失败");
+    let (_, body) = h.push(firing_payload(1)).await;
+    assert_eq!(body["event"], "repeated");
+    assert_eq!(body["action"], "send_new");
+    let ids = group_message_ids(&h, &gid).await;
+    assert_eq!(ids.len(), 2, "应有旧卡与新卡两条投递: {ids:?}");
+    let (new_msg, old_msg) = (ids[0].clone(), ids[1].clone());
+    assert_ne!(new_msg, old_msg);
+
+    // 点旧卡：只回 toast，绝不回 card。
+    let (status, resp) =
+        post_card_callback(&h, ignore_event("test-token-old-card", &gid, &old_msg)).await;
+    assert_eq!(status, 200, "{resp}");
+    assert!(resp.get("toast").is_some(), "旧卡回调仍应回 toast: {resp}");
+    assert!(resp.get("card").is_none(), "旧卡回调不得回 card: {resp}");
+
+    // 缺失 open_message_id 同样不回 card（无法判定是否当前卡片）。
+    let mut no_context = ignore_event("test-token-old-card", &gid, &new_msg);
+    no_context["event"]
+        .as_object_mut()
+        .unwrap()
+        .remove("context");
+    let (status, resp) = post_card_callback(&h, no_context).await;
+    assert_eq!(status, 200, "{resp}");
+    assert!(
+        resp.get("card").is_none(),
+        "缺 open_message_id 不得回 card: {resp}"
+    );
+}
+
+/// 当前卡片（`event.context.open_message_id` == 该分组当前卡片的 message_id）的回调仍要回 `card`。
+#[tokio::test]
+async fn card_callback_from_current_card_still_returns_card() {
+    let mut h = start().await;
+    let _ = h.create_channel().await;
+    let channel_id = h.channel_id.clone().unwrap();
+    put_policy_flag(&h, &channel_id, "pin_unresolved", json!(true)).await;
+    put_settings_with_token(&h, "test-token-current-card").await;
+
+    let (_, body) = h.push(firing_payload(1)).await;
+    let gid = body["alert_group_id"].as_str().unwrap().to_string();
+    let ids = group_message_ids(&h, &gid).await;
+    assert_eq!(ids.len(), 1);
+    let current = ids[0].clone();
+
+    let (status, resp) =
+        post_card_callback(&h, ignore_event("test-token-current-card", &gid, &current)).await;
+    assert_eq!(status, 200, "{resp}");
+    assert!(
+        resp.get("card").is_some(),
+        "当前卡片回调必须回 card: {resp}"
+    );
+
+    // 忽略后 pin_ignored=true，按钮变成「恢复 Pin」；再用同一张卡片点「恢复 Pin」也回 card。
+    let g = wait_pin_ignored(&h, &gid, 3).await;
+    assert_eq!(g["pin_ignored"].as_bool(), Some(true));
+    let (status, resp) =
+        post_card_callback(&h, restore_event("test-token-current-card", &gid, &current)).await;
+    assert_eq!(status, 200, "{resp}");
+    assert!(
+        resp.get("card").is_some(),
+        "当前卡片「恢复 Pin」回调必须回 card: {resp}"
+    );
+}
+
+/// 回归：已恢复（Resolved）分组点「恢复 Pin」后，`pinned_messages` 必须非空。
+///
+/// Resolved 时 `active_delivery_id` 被置 None，旧实现取不到 `current_message_id` 导致
+/// reconcile_pins 的 Resolved 分支什么都不 Pin（「恢复 Pin」no-op）。
+#[tokio::test]
+async fn card_restore_pin_after_resolved_repins_latest_delivery() {
+    let mut h = start().await;
+    let _ = h.create_channel().await;
+    let channel_id = h.channel_id.clone().unwrap();
+    put_policy_flag(&h, &channel_id, "pin_unresolved", json!(true)).await;
+    put_policy_flag(&h, &channel_id, "pin_resolved", json!(true)).await;
+    put_policy_flag(&h, &channel_id, "resolved_policy", json!("update_previous")).await;
+    put_settings_with_token(&h, "test-token-restore-resolved").await;
+
+    let (_, body) = h.push(firing_payload(1)).await;
+    let gid = body["alert_group_id"].as_str().unwrap().to_string();
+    let msg = group_message_ids(&h, &gid).await[0].clone();
+
+    // 先「忽略并 unpin」置 pin_ignored，清空 Pin 记录。
+    let (status, resp) =
+        post_card_callback(&h, ignore_event("test-token-restore-resolved", &gid, &msg)).await;
+    assert_eq!(status, 200, "{resp}");
+    let g = wait_pin_ignored(&h, &gid, 3).await;
+    assert_eq!(g["pin_ignored"].as_bool(), Some(true));
+    assert!(group_pinned_messages(&h).await.is_empty());
+
+    // 全部恢复：原地更新 → Delivery 变 Resolved，active_delivery_id 被置 None。
+    let (_, body) = h.push(resolved_payload()).await;
+    assert_eq!(body["event"], "resolved");
+    assert_eq!(body["action"], "update_in_place");
+    let g = h.get(&format!("/api/v1/alert-groups/{gid}")).await.1;
+    assert_eq!(g["status"], "resolved");
+    assert!(
+        g["active_delivery_id"].is_null(),
+        "已恢复分组 active_delivery_id 应为 None: {g}"
+    );
+    assert!(group_pinned_messages(&h).await.is_empty());
+
+    // 点「恢复 Pin」：应回退取该组最新一条有 lark_message_id 的 delivery（即这张恢复卡）并 Pin 上。
+    let restore_msg = group_message_ids(&h, &gid).await[0].clone();
+    let (status, resp) = post_card_callback(
+        &h,
+        restore_event("test-token-restore-resolved", &gid, &restore_msg),
+    )
+    .await;
+    assert_eq!(status, 200, "{resp}");
+    let mut g = h.get(&format!("/api/v1/alert-groups/{gid}")).await.1;
+    for _ in 0..80 {
+        if g["pin_ignored"].as_bool() == Some(false) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        g = h.get(&format!("/api/v1/alert-groups/{gid}")).await.1;
+    }
+    assert_eq!(g["pin_ignored"].as_bool(), Some(false));
+    let pinned = group_pinned_messages(&h).await;
+    assert!(
+        !pinned.is_empty(),
+        "已恢复分组「恢复 Pin」后 pinned_messages 必须非空"
+    );
+    assert_eq!(pinned, vec![restore_msg]);
+    let mut audit_total = 0;
+    for _ in 0..40 {
+        let (_, audit) = h.get("/api/v1/audit-logs?action=pin.restored").await;
+        audit_total = audit["total"].as_u64().unwrap_or(0);
+        if audit_total >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        audit_total >= 1,
+        "恢复 Pin 应写 pin.restored 审计: {audit_total}"
+    );
 }
 
 /// R4c：管理端「忽略并 unpin」/「恢复 Pin」反向出口。
