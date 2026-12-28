@@ -130,17 +130,25 @@ POST /api/v1/hooks/alertmanager/{token}
     与投递流水线共用同一把按 `(hook_id, group_key)` 的 keyed lock，避免并发丢标志。
   - **可逆切换**：按钮随 `pin_ignored` 在「忽略并 unpin」⇄「恢复 Pin」之间切换——渲染出口按分组
     状态改写按钮文案与 `alkh_action`（`ignore_unpin` / `restore_pin`）；点击「恢复 Pin」会清除标志
-    并按策略重新 Pin 当前活跃卡片。渲染期改写保证**重复 / 恢复 / 更新后按钮状态仍然一致**（不是只改一次）。
+    并按策略重新 Pin 当前卡片（`current_message_id` 优先取 `active_delivery_id` 的 `lark_message_id`；
+    已恢复分组该指针为 None 时，回退取该组按 `created_at` 最新的、有 `lark_message_id` 的投递）。
+    渲染期改写保证**重复 / 恢复 / 更新后按钮状态仍然一致**（不是只改一次）。
     仅 JSON 模板（`CardSource = BuilderJson`）生效；飞书模板 ID（`BuilderTemplate`，已停用）不参与切换。
   - 入口：飞书「卡片回传交互」事件 `card.action.trigger` → `POST /api/v1/lark/card-callback`
     （公开端点，用应用设置里的 **Verification Token** 校验来源）。按钮通过内置默认卡 +
     可拖拽积木「忽略并 unpin 按钮」（callback value = `{"alkh_action":"ignore_unpin"|"restore_pin","alert_group_id":"${alert_group_id}"}`）
     提供；飞书要求 3s 内 ack，故**回调内即时渲染并返回「切换后」的卡片**（仅本地渲染、无外呼），
     真实撤销 / 恢复 Pin 与审计在后台异步执行。
+  - **回调回卡只对当前卡片**：飞书会把响应里的 `card` 覆盖到被点击的那条消息上。服务端按
+    `event.context.open_message_id` 判定被点消息，仅当它等于该分组当前卡片的 message_id
+    （`group.active_delivery_id` → 该投递的 `lark_message_id`；`active_delivery_id` 为空时取
+    该组按 `created_at` 最新的、有 `lark_message_id` 的投递）才 `render_toggled_card` 并回
+    `card`；旧卡或缺失 `open_message_id` 只回 toast、不回 `card`（否则旧卡会被重渲染成与
+    最新卡相同的内容，群里出现同文重复卡片）。
   - 管理端反向出口：`POST / DELETE /api/v1/alert-groups/{id}/pin-ignore` 可手动忽略 / 恢复 Pin。
   - 安全：采用 Verification Token 校验，**不启用**飞书 Encrypt Key 加密策略（启用后事件体加密，
     需 AES 解密，本服务不引入该复杂度）。
-  - 审计动作 `pin.ignored`，指标 `alkh_pins_ignored_total`。
+  - 审计动作 `pin.ignored` / `pin.restored`，指标 `alkh_pins_ignored_total`。
 - **R5 静默期**：`mute_until` 未过期时抑制所有发送类动作，但事件分类与分组状态照常推进
   （即解除静默后不会补发历史消息，只反映最新状态）。
 - **R6 聚合窗口**：`aggregation_window_secs > 0` 时，同一 `(hook, group_key)` 在窗口内的事件
