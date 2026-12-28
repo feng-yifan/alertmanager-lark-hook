@@ -125,9 +125,42 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
 
     let gid = AlertGroupId::from_string(group_id);
 
-    // 5. 即时渲染「切换后的卡片」并回给飞书（本地渲染、无外呼），让用户马上看到按钮变化。
-    //    渲染失败不影响主流程，降级为只回 toast。
-    let card_payload = render_toggled_card(&state, &gid, action).await;
+    // 5. 只有「被点的那条消息」正是该分组的当前卡片时才回 `card`。
+    //
+    //    飞书会把响应里的 `card` 覆盖到被点击的那条消息上。如果无条件按当前分组快照
+    //    `render_toggled_card`，用户点旧卡（重复通知留下的上一张卡片）时，旧卡会被
+    //    刷成和最新卡完全一样的内容，群里出现两张同文卡片（重复卡片）。
+    //    因此先用 `event.context.open_message_id` 与「该分组当前卡片的 message_id」
+    //    比对：相等才渲染并回 `card`；旧卡或缺失 `open_message_id` 只回 toast。
+    let open_message_id = value
+        .pointer("/event/context/open_message_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let is_current_card = match open_message_id {
+        Some(mid) => match state.intake.current_card_message_id(&gid).await {
+            Ok(Some(cur)) => cur == mid,
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!(error = %e, "读取分组当前卡片 message_id 失败，仅回 toast");
+                false
+            }
+        },
+        None => false,
+    };
+    if !is_current_card {
+        tracing::debug!(
+            group_id = %gid,
+            open_message_id = ?open_message_id,
+            "卡片回调不是来自当前卡片，只回 toast（不回 card）"
+        );
+    }
+    // 即时渲染「切换后的卡片」并回给飞书（本地渲染、无外呼），让用户马上看到按钮变化。
+    // 渲染失败不影响主流程，降级为只回 toast。
+    let card_payload = if is_current_card {
+        render_toggled_card(&state, &gid, action).await
+    } else {
+        None
+    };
 
     // 6. 真实副作用（撤销/恢复 Pin、审计、指标）异步执行：飞书要求 3s 内 ack，而
     //    Pin 调用可能多条多次外呼，不能阻塞响应。
@@ -136,7 +169,7 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
     tokio::spawn(async move {
         let result = match action {
             CallbackAction::Ignore => state2.intake.ignore_and_unpin(&gid2, operator).await,
-            CallbackAction::Restore => state2.intake.unignore_pin(&gid2).await,
+            CallbackAction::Restore => state2.intake.unignore_pin(&gid2, operator).await,
         };
         match result {
             Ok(out) if out.found => {

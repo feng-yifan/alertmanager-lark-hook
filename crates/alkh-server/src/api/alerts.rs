@@ -127,7 +127,7 @@ pub async fn unignore_pin(
     Ok(Json(
         state
             .intake
-            .unignore_pin(&id)
+            .unignore_pin(&id, None)
             .await
             .map_err(ApiError::from)?,
     ))

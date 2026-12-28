@@ -173,4 +173,5 @@ pub mod action {
     pub const AUTH_PASSWORD_CHANGED: &str = "auth.password_changed";
     pub const TEST_MESSAGE: &str = "message.test";
     pub const PIN_IGNORED: &str = "pin.ignored";
+    pub const PIN_RESTORED: &str = "pin.restored";
 }

@@ -179,6 +179,30 @@ impl IntakeService {
         &self.aggregator
     }
 
+    /// 「该分组当前卡片」的 message_id。
+    ///
+    /// 优先走 `group.active_delivery_id` → 该投递的 `lark_message_id`；分组已恢复时
+    /// `active_delivery_id` 会被置 `None`，此时回退取该组按 `created_at` 最新的、
+    /// 有 `lark_message_id` 的投递（`list_by_group` 按 created_at 倒序返回）。
+    pub async fn current_card_message_id(
+        &self,
+        group_id: &AlertGroupId,
+    ) -> AppResult<Option<String>> {
+        let Some(group) = self.deps.groups.get(group_id).await? else {
+            return Ok(None);
+        };
+        if let Some(did) = group.active_delivery_id.as_ref() {
+            return Ok(self
+                .deps
+                .deliveries
+                .get(did)
+                .await?
+                .and_then(|d| d.lark_message_id));
+        }
+        let deliveries = self.deps.deliveries.list_by_group(group_id).await?;
+        Ok(deliveries.into_iter().find_map(|d| d.lark_message_id))
+    }
+
     /// 接收一次 AlertManager 推送。**只要状态已持久化就返回 `Ok`**，发送失败交给后台重试。
     pub async fn handle_hook(&self, token: &str, body: &[u8]) -> AppResult<IntakeOutcome> {
         let now = self.deps.now();
@@ -509,9 +533,18 @@ impl IntakeService {
         })
     }
 
-    /// 管理端「恢复 Pin」（反向出口）：清除 `pin_ignored` 并按策略重新对账，把当前活跃卡片
-    /// 重新 Pin 上（若分组仍在 firing 且策略开启）。
-    pub async fn unignore_pin(&self, group_id: &AlertGroupId) -> AppResult<IgnoreOutcome> {
+    /// 管理端 / 卡片回调的「恢复 Pin」（反向出口）：清除 `pin_ignored` 并按策略重新对账，
+    /// 把当前卡片重新 Pin 上（若分组仍在 firing 且策略开启）。
+    ///
+    /// 已恢复（Resolved）分组 `active_delivery_id` 已被置 None：此时回退取该组按
+    /// `created_at` 最新的、有 `lark_message_id` 的投递作当前卡片，否则 Resolved 分支
+    /// 拿不到 `current_message_id`，什么都 Pin 不上。
+    pub async fn unignore_pin(
+        &self,
+        group_id: &AlertGroupId,
+        operator: Option<String>,
+    ) -> AppResult<IgnoreOutcome> {
+        let now = self.deps.now();
         let Some(probe) = self.deps.groups.get(group_id).await? else {
             return Ok(IgnoreOutcome {
                 found: false,
@@ -536,20 +569,29 @@ impl IntakeService {
             .get(&group.channel_id)
             .await?
             .unwrap_or_else(|| NotificationPolicy::default_for(group.channel_id.clone()));
-        // 恢复 Pin 时要重新 Pin 当前活跃卡片：取活跃投递的 message_id。
-        let current_msg = match group.active_delivery_id.clone() {
-            Some(did) => self
-                .deps
-                .deliveries
-                .get(&did)
-                .await?
-                .and_then(|d| d.lark_message_id),
-            None => None,
-        };
+        // 恢复 Pin 时要重新 Pin 当前卡片：优先 active_delivery_id → delivery.lark_message_id；
+        // active_delivery_id 为空（分组已恢复）→ 该组最新一条有 lark_message_id 的投递。
+        let current_msg = self.current_card_message_id(group_id).await?;
+        let before = group.pinned_messages.len();
         self.sender
             .reconcile_pins(&mut group, &policy, current_msg.as_deref())
             .await;
+        let pinned = group.pinned_messages.len().saturating_sub(before);
         self.deps.groups.upsert(&group).await?;
+        tracing::info!(group_id = %group.id, pinned, "已恢复 Pin");
+        let log = AuditLog::new(
+            AuditActor::system("card_callback"),
+            audit_action::PIN_RESTORED,
+            Outcome::Ok,
+            now,
+        )
+        .target(group.channel_id.to_string())
+        .detail(json!({
+            "alert_group_id": group.id.to_string(),
+            "operator": operator,
+            "pinned": pinned,
+        }));
+        self.write_audit(log).await;
         Ok(IgnoreOutcome {
             found: true,
             unpinned: 0,
