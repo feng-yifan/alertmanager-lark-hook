@@ -59,20 +59,34 @@ macro_rules! id_type {
     };
 }
 
-id_type!(/// 消息渠道（群聊 / 单聊用户）。
-ChannelId);
-id_type!(/// 渠道下的一个 AlertManager 接入端点。
-HookId);
-id_type!(/// 卡片模板。
-CardTemplateId);
-id_type!(/// 以 AlertManager `groupKey` 为自然键的告警分组。
-AlertGroupId);
-id_type!(/// 一次具体的消息投递。
-DeliveryId);
-id_type!(/// 管理后台用户。
-AdminUserId);
-id_type!(/// 管理后台会话。
-SessionId);
+id_type!(
+    /// 消息渠道（群聊 / 单聊用户）。
+    ChannelId
+);
+id_type!(
+    /// 渠道下的一个 AlertManager 接入端点。
+    HookId
+);
+id_type!(
+    /// 卡片模板。
+    CardTemplateId
+);
+id_type!(
+    /// 以 AlertManager `groupKey` 为自然键的告警分组。
+    AlertGroupId
+);
+id_type!(
+    /// 一次具体的消息投递。
+    DeliveryId
+);
+id_type!(
+    /// 管理后台用户。
+    AdminUserId
+);
+id_type!(
+    /// 管理后台会话。
+    SessionId
+);
 
 #[cfg(test)]
 mod tests {
